@@ -1,0 +1,1040 @@
+---
+title: 'HCC surveillance in Canada'
+subtitle: 'HAD 5312H- Decision Modeling for Clinical Policy and Economic Evaluation'
+author: "Anudari Zorigtbaatar - The DARTH workgroup"
+output:
+  html_document: default
+  pdf_document: default
+---
+
+# Acknowlegdement
+
+For this work we made use of the template developed by the Decision Analysis in R for Technologies in Health (DARTH) workgroup: <http://darthworkgroup.com>.
+
+The notation of our code is based on the following provided framework and coding convention: Alarid-Escudero, F., Krijkamp, E., Pechlivanoglou, P. et al. A Need for Change! A Coding Framework for Improving Transparency in Decision Modeling. PharmacoEconomics 37, 1329–1339 (2019). <https://doi.org/10.1007/s40273-019-00837-x>.
+
+Other work from DARTH can be found on the website: <http://darthworkgroup.com/publications/>
+
+# Copyright for assignment work
+
+Copyright 2017, THE HOSPITAL FOR SICK CHILDREN AND THE COLLABORATING INSTITUTIONS.All rights reserved in Canada, the United States and worldwide. Copyright, trademarks, trade names and any and all associated intellectual property are exclusively owned by THE HOSPITAL FOR Sick CHILDREN and the collaborating  institutions. These materials may be used, reproduced, modified, distributed and adapted with proper attribution.
+
+
+\newpage
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE, eval = TRUE)
+options(scipen = 999)  # disable scientific notation
+rm(list = ls())        # clear memory (removes all the variables from the workspace)
+```
+
+Change `eval` to `TRUE` if you want to knit this document.
+
+# 01 Load packages
+
+```{r }
+if (!require('pacman')) install.packages('pacman'); library(pacman) 
+# load (install if required) packages from CRAN
+p_load("devtools", "dplyr", "scales", "ellipse", "ggplot2", "lazyeval", "igraph", "truncnorm", "ggraph", "reshape2", "knitr", "markdown", "stringr", "dampack", "matrixStats")
+# load (install if required) packages from GitHub
+# install_github("DARTH-git/darthtools", force = TRUE) # Uncomment if there is a newer version
+p_load_gh("DARTH-git/darthtools")
+```
+
+# 02 Load functions
+
+```{r}
+# No functions needed 
+```
+
+# 03 Model input
+
+```{r}
+## General setup 
+set.seed(1)                # set the seed  
+cycle_length   <- 1/12     # cycle length equal to one year (use 1/12 for monthly)
+n_cycles       <- 840      # time horizon, number of cycles (70 years x 12 months)
+n_i            <- 1000     # number of individuals (1000 is hypothetical)
+
+age_start <- 50  # most HCC models assume middle-aged adults with cirrhosis
+
+# the 4 health states of the model:
+v_names_states  <- c("CC",               # Compensated cirrhosis  (Cirrhosis)
+                     "DC",               # Decompensated cirrhosis  
+                     "Early HCC",        # Equivalent to BCLC 0/A (Surgery)
+                     "Intermediate HCC", # Equivalent to BCLC B (Non-Surgical intervention)
+                     "Advanced HCC",     # Equivalent to BCLC C (Transplant)
+                     "Terminal HCC",     # Equivalent to BCLC D (Palliative care)
+                     "Death")  # Dead (D)
+
+v_names_cycles  <- paste("cycle", 0:n_cycles)    # cycle names
+n_states        <- length(v_names_states)        # number of health states                   
+
+
+### Discounting factors 
+d_c <- 0.015 # annual discount rate for costs 
+d_e <- 0.015 # annual discount rate for QALYs
+
+### Strategies 
+v_names_str   <- c("No surveillance",   # store the strategy names
+                  "US surveillance",
+                  "GALAD surveillance",
+                  "Risk-stratified surveillance",
+                  "Precision surveillance")         #The initial backbone code was done                                                          without precision surveillance 
+
+n_str         <- length(v_names_str)     # number of strategies
+
+### Transition probabilities 
+# Helper function to convert annual to monthly probability
+annual_to_monthly <- function(p_annual) {
+  1 - exp(-p_annual / 12)
+}
+
+
+p_lowrisk          <- 0.281  # 28.1% of the population
+p_intermediaterisk <- 0.549  # 54.9% of the population
+p_highrisk         <- 0.17   # 17.0% of the population
+
+
+sample_parameters <- function() {
+  # Transition probabilities (beta-distributed)
+  p_CC_DC        <<- rbeta(1, 10, 190)
+  p_CC_HCC_low   <<- rbeta(1, 5, 995)
+  p_CC_HCC_mid   <<- rbeta(1, 15, 985)
+  p_CC_HCC_high  <<- rbeta(1, 50, 950)
+  p_DC_HCC       <<- rbeta(1, 40, 960)
+  p_early_mid    <<- rbeta(1, 90, 10)
+  p_mid_advanced <<- rbeta(1, 80, 20)
+  
+  # BCLC terminal progression
+  p_CC_early_terminal    <<- rbeta(1, 5, 995)
+  p_CC_mid_terminal      <<- rbeta(1, 15, 985)
+  p_CC_advanced_terminal <<- rbeta(1, 25, 975)
+  p_DC_early_terminal    <<- rbeta(1, 20, 980)
+  p_DC_mid_terminal      <<- rbeta(1, 30, 970)
+  p_DC_advanced_terminal <<- rbeta(1, 40, 960)
+
+  # Stage-specific decompensation in HCC
+  p_DC_hcc_early <<- annual_to_monthly(rbeta(1, 3, 97))
+  p_DC_hcc_mid   <<- annual_to_monthly(rbeta(1, 7, 93))
+  p_DC_hcc_adv   <<- annual_to_monthly(rbeta(1, 12, 88))
+
+  # Test performance (beta-distributed)
+  sens_us      <<- rbeta(1, 73, 27)
+  spec_us      <<- rbeta(1, 94, 6)
+  sens_galad   <<- rbeta(1, 91, 9)
+  spec_galad   <<- rbeta(1, 85, 15)
+  sens_mri_early <<- rbeta(1, 74, 26)
+  sens_mri_advanced_terminal <<- rbeta(1, 95, 5)
+  sens_amri    <<- rbeta(1, 92, 8)
+  spec_mri     <<- rbeta(1, 96, 4)
+
+  # False positives
+  p_fp_us    <<- 1 - spec_us
+  p_fp_amri  <<- 1 - spec_mri
+  p_fp_galad <<- 1 - spec_galad
+
+  ### State rewards Costs (gamma-distributed)
+  c_us          <<- rgamma(1, 20, 1/5)
+  c_afp         <<- rgamma(1, 5, 1/2)
+  c_mri         <<- rgamma(1, 25, 1/10)
+  c_amri        <<- rgamma(1, 20, 1/10)
+  c_biopsy      <<- rgamma(1, 15, 1/10)
+  c_biopsy_comp <<- rgamma(1, 20, 1/35.7)
+  c_galad       <<- rgamma(1, 20, 1/4.43)
+  c_early       <<- rgamma(1, 50, 1/792)
+  c_mid         <<- rgamma(1, 80, 1/923)
+  c_advanced    <<- rgamma(1, 70, 1/954)
+  c_cc          <<- rgamma(1, 40, 1/75.9)
+  c_dc          <<- rgamma(1, 50, 1/348.5)
+  c_monthly_pall<<- rgamma(1, 25, 1/203.4)
+
+  # Utilities (beta-distributed)
+  u_cc <<- rbeta(1, 85, 15); u_dc <<- rbeta(1, 78, 22)
+  u_diagnosed_early      <<- rbeta(1, 82, 18)
+  u_undiagnosed_early    <<- rbeta(1, 62, 38)
+  u_diagnosed_mid        <<- rbeta(1, 74, 26)
+  u_undiagnosed_mid      <<- rbeta(1, 59, 41)
+  u_diagnosed_advanced   <<- rbeta(1, 70, 30)
+  u_undiagnosed_advanced <<- rbeta(1, 55, 45)
+  u_diagnosed_terminal   <<- rbeta(1, 62, 38)
+  u_undiagnosed_terminal <<- rbeta(1, 30, 70)
+  u_diagnosed_hcc_dc     <<- rbeta(1, 52, 48)
+  u_undiagnosed_hcc_dc   <<- rbeta(1, 40, 60)
+
+  # Other biopsy/test assumptions (fixed or external)
+  n_fullmri_truepositive              <<- 1.5
+  n_fullmri_fp_usa                    <<- 1.2
+  n_fullmri_fp_amri                   <<- 2
+  n_fullmri_fp_galad                  <<- 1.2
+  p_biopsy_indetmri_early             <<- 0.03
+  p_biopsy_indetmri_advanced_terminal <<- 0.10
+  p_comp_biopsy                       <<- 0.006
+  p_death_biopsy                      <<- 0.0008
+}
+
+
+# Survival
+medsurv_to_monthly_pdeath <- function(median_surv_years) {
+  lambda <- log(2) / (median_surv_years * 12)
+  1 - exp(-lambda)
+}
+
+annual_excess_mortality_CC          <- 0.04
+medsurv_dc                          <- 2.5
+medsurv_diagnosed_early_cc          <- 8
+medsurv_undiagnosed_early_cc        <- 2.9
+medsurv_diagnosed_intermediate_cc   <- 3.7
+medsurv_undiagnosed_intermediate_cc <- 1.5
+medsurv_diagnosed_advanced_cc       <- 1.5
+medsurv_undiagnosed_advanced_cc     <- 0.75
+medsurv_diagnosed_early_dc          <- 2.5
+medsurv_undiagnosed_early_dc        <- 2.5
+medsurv_diagnosed_intermediate_dc   <- 2.5
+medsurv_undiagnosed_intermediate_dc <- 1.5
+medsurv_diagnosed_advanced_dc       <- 1.5
+medsurv_undiagnosed_advanced_dc.    <- 0.75
+med_surv_terminal                   <- 0.5
+
+# Annual probabilities of death
+p_mort <- read.csv("~/Documents/IHPME/Coursework/7- HAD5312H Decision Modelling /Final project/mortProb_age.csv")
+
+# Age distribution
+age_start <- round(rnorm(n_i, mean = 49.8, sd = 15))
+age_start <- pmin(pmax(age_start, 40), 90)
+
+
+```
+
+## 03.2 Calculate internal model parameters
+
+``` {r}
+### Discount weight for costs and effects 
+v_dwc   <- 1 / ((1 + (d_e * cycle_length)) ^ (0:n_cycles))
+v_dwe   <- 1 / ((1 + (d_c * cycle_length)) ^ (0:n_cycles))
+
+# Within-cycle correction (WCC) - method  options Simpson's 1/3 rule, "half-cycle" or "none" 
+v_wcc    <- darthtools::gen_wcc(n_cycles = n_cycles, 
+                                method = "Simpson1/3") # vector of wcc
+```
+
+# 04 Sample individual level characteristics
+
+## 04.1 Static characteristics
+
+```{r}
+# Sample the treatment effect modifier at baseline
+v_x <- runif(n_i, min = 0.95, max = 1.05)
+
+# Use the normally distributed ages already generated
+v_age0 <- age_start  # from earlier step using rnorm()
+
+# Define the risk groups (still valid as-is)
+v_risk_group <- sample(
+  x = c("low", "mid", "high"),
+  size = n_i,
+  replace = TRUE,
+  prob = c(p_lowrisk, p_intermediaterisk, p_highrisk)
+)
+
+
+```
+
+## 04.2 Dynamic characteristics 
+
+```{r}
+# Specify the initial health state of the individuals 
+# everyone begins in the healthy state (in this example)
+v_M_init          <- rep("CC", times = n_i)   
+v_n_cycles_s_init <- rep(0, n_i) 
+```
+
+## 04.3 Create a dataframe with the individual characteristics 
+
+```{r}
+# create a data frame with each individual's 
+# ID number, treatment effect modifier, age and initial time in sick state 
+df_X <- data.frame(
+  ID          = 1:n_i,
+  x           = v_x,
+  Age         = v_age0,
+  n_cycles_s  = v_n_cycles_s_init,
+  M_init      = v_M_init,
+  risk_group  = v_risk_group
+)
+
+head(df_X)  # print the first rows of the dataframe
+```
+
+# 05 Define Simulation Functions
+
+## NEW 05.1 Probability function
+
+The `Probs` function updates the transition probabilities of every cycle is shown below.
+
+```{r}
+
+Probs <- function(M_t, df_X, diagnosed, decomp) {
+  m_p_t <- matrix(0, nrow = n_states, ncol = n_i)
+  rownames(m_p_t) <- v_names_states
+
+  p_HD_all <- dplyr::inner_join(df_X, p_mort, by = c("Age"))
+  p_mort_vec <- p_HD_all$p_HD
+
+  is_CC   <- M_t == "CC"
+  is_DC   <- M_t == "DC"
+  is_EHCC <- M_t == "Early HCC"
+  is_IHCC <- M_t == "Intermediate HCC"
+  is_AHCC <- M_t == "Advanced HCC"
+  is_THCC <- M_t == "Terminal HCC"
+  is_Death <- M_t == "Death"
+
+  # Convert annual to monthly
+  p_CC_DC_m <- annual_to_monthly(p_CC_DC)
+  p_CC_HCC_low_m <- annual_to_monthly(p_CC_HCC_low)
+  p_CC_HCC_mid_m <- annual_to_monthly(p_CC_HCC_mid)
+  p_CC_HCC_high_m <- annual_to_monthly(p_CC_HCC_high)
+  p_DC_HCC_m <- annual_to_monthly(p_DC_HCC)
+
+  # Compensated cirrhosis
+  p_death_CC <- annual_to_monthly(annual_excess_mortality_CC) + p_mort_vec[is_CC]
+  for (risk in c("low", "mid", "high")) {
+    idx <- which(is_CC & df_X$risk_group == risk)
+    p_HCC <- switch(risk,
+                    "low" = p_CC_HCC_low_m,
+                    "mid" = p_CC_HCC_mid_m,
+                    "high" = p_CC_HCC_high_m)
+    m_p_t["CC", idx] <- 1 - p_CC_DC_m - p_HCC - p_death_CC[idx]
+    m_p_t["DC", idx] <- p_CC_DC_m
+    m_p_t["Early HCC", idx] <- p_HCC
+    m_p_t["Death", idx] <- p_death_CC[idx]
+  }
+
+  # Decompensated cirrhosis
+  idx_DC <- which(is_DC)
+  p_DC_death <- medsurv_to_monthly_pdeath(medsurv_dc) + p_mort_vec[idx_DC]
+  m_p_t["DC", idx_DC] <- 1 - p_DC_HCC_m - p_DC_death
+  m_p_t["Early HCC", idx_DC] <- p_DC_HCC_m
+  m_p_t["Death", idx_DC] <- p_DC_death
+
+  # EARLY HCC
+  idx_E_diag_cc     <- which(is_EHCC & diagnosed & !decomp)
+  idx_E_undiag_cc   <- which(is_EHCC & !diagnosed & !decomp)
+  idx_E_dc          <- which(is_EHCC & decomp)
+
+  # Only undiagnosed progress
+  m_p_t["Intermediate HCC", c(idx_E_undiag_cc, idx_E_dc)] <- annual_to_monthly(p_early_mid)
+
+  # Death
+  m_p_t["Death", idx_E_diag_cc]    <- medsurv_to_monthly_pdeath(medsurv_diagnosed_early_cc) + p_mort_vec[idx_E_diag_cc]
+  m_p_t["Death", idx_E_undiag_cc]  <- medsurv_to_monthly_pdeath(medsurv_undiagnosed_early_cc) + p_mort_vec[idx_E_undiag_cc]
+  m_p_t["Death", idx_E_dc]         <- medsurv_to_monthly_pdeath(medsurv_diagnosed_early_dc) + p_mort_vec[idx_E_dc]
+
+  m_p_t["Early HCC", c(idx_E_diag_cc, idx_E_undiag_cc, idx_E_dc)] <- 
+    1 - colSums(m_p_t[, c(idx_E_diag_cc, idx_E_undiag_cc, idx_E_dc), drop = FALSE])
+
+  # INTERMEDIATE HCC
+  idx_I_diag_cc     <- which(is_IHCC & diagnosed & !decomp)
+  idx_I_undiag_cc   <- which(is_IHCC & !diagnosed & !decomp)
+  idx_I_dc          <- which(is_IHCC & decomp)
+
+  # Only undiagnosed progress
+  m_p_t["Advanced HCC", c(idx_I_undiag_cc, idx_I_dc)] <- annual_to_monthly(p_mid_advanced)
+
+  # Death
+  m_p_t["Death", idx_I_diag_cc]    <- medsurv_to_monthly_pdeath(medsurv_diagnosed_intermediate_cc) + p_mort_vec[idx_I_diag_cc]
+  m_p_t["Death", idx_I_undiag_cc]  <- medsurv_to_monthly_pdeath(medsurv_undiagnosed_intermediate_cc) + p_mort_vec[idx_I_undiag_cc]
+  m_p_t["Death", idx_I_dc]         <- medsurv_to_monthly_pdeath(medsurv_diagnosed_intermediate_dc) + p_mort_vec[idx_I_dc]
+
+  m_p_t["Intermediate HCC", c(idx_I_diag_cc, idx_I_undiag_cc, idx_I_dc)] <- 
+    1 - colSums(m_p_t[, c(idx_I_diag_cc, idx_I_undiag_cc, idx_I_dc), drop = FALSE])
+
+  # ADVANCED HCC
+  idx_A_diag_cc     <- which(is_AHCC & diagnosed & !decomp)
+  idx_A_undiag_cc   <- which(is_AHCC & !diagnosed & !decomp)
+  idx_A_dc          <- which(is_AHCC & decomp)
+
+  # Only undiagnosed progress
+  m_p_t["Terminal HCC", c(idx_A_undiag_cc)] <- annual_to_monthly(p_CC_advanced_terminal)
+  m_p_t["Terminal HCC", c(idx_A_dc)]       <- annual_to_monthly(p_DC_advanced_terminal)
+
+  # Death
+  m_p_t["Death", idx_A_diag_cc]    <- medsurv_to_monthly_pdeath(medsurv_diagnosed_advanced_cc) + p_mort_vec[idx_A_diag_cc]
+  m_p_t["Death", idx_A_undiag_cc]  <- medsurv_to_monthly_pdeath(medsurv_undiagnosed_advanced_cc) + p_mort_vec[idx_A_undiag_cc]
+  m_p_t["Death", idx_A_dc]         <- medsurv_to_monthly_pdeath(medsurv_diagnosed_advanced_dc) + p_mort_vec[idx_A_dc]
+
+  m_p_t["Advanced HCC", c(idx_A_diag_cc, idx_A_undiag_cc, idx_A_dc)] <- 
+    1 - colSums(m_p_t[, c(idx_A_diag_cc, idx_A_undiag_cc, idx_A_dc), drop = FALSE])
+
+  # TERMINAL HCC
+  idx_T <- which(is_THCC)
+  m_p_t["Death", idx_T] <- medsurv_to_monthly_pdeath(med_surv_terminal) + p_mort_vec[idx_T]
+  m_p_t["Terminal HCC", idx_T] <- 1 - m_p_t["Death", idx_T]
+
+  # DEAD
+  idx_D <- which(is_Death)
+  m_p_t["Death", idx_D] <- 1
+
+  return(t(m_p_t))
+}
+```
+
+## 05.3 Health outcome function
+
+The `Effs` function to update the utilities at every cycle.
+
+```{r}
+Effs <- function(M_t, diagnosed, decomp, df_X, cycle_length = 1/12) {
+  # Arguments:
+  # M_t: current health state at cycle t (character vector)
+  # diagnosed: logical vector for whether HCC is diagnosed
+  # decomp: logical vector for whether cirrhosis is decompensated
+  # df_X: data frame of individual-level characteristics
+  # cycle_length: model cycle length in years (default is monthly)
+
+  u_t <- numeric(length(M_t))  # Initialize utility vector
+
+  # Compensated cirrhosis
+  u_t[M_t == "CC"] <- u_cc
+
+  # Decompensated cirrhosis
+  u_t[M_t == "DC"] <- u_dc
+
+  # Early HCC
+  u_t[M_t == "Early HCC" & diagnosed]    <- u_diagnosed_early
+  u_t[M_t == "Early HCC" & !diagnosed]   <- u_undiagnosed_early
+
+  # Intermediate HCC
+  u_t[M_t == "Intermediate HCC" & diagnosed]  <- u_diagnosed_mid
+  u_t[M_t == "Intermediate HCC" & !diagnosed] <- u_undiagnosed_mid
+
+  # Advanced HCC
+  u_t[M_t == "Advanced HCC" & diagnosed]  <- u_diagnosed_advanced
+  u_t[M_t == "Advanced HCC" & !diagnosed] <- u_undiagnosed_advanced
+
+  # Terminal HCC
+  u_t[M_t == "Terminal HCC" & diagnosed]  <- u_diagnosed_terminal
+  u_t[M_t == "Terminal HCC" & !diagnosed] <- u_undiagnosed_terminal
+
+  # HCC + DC: override utilities for any HCC state if decompensated
+  hcc_states <- c("Early HCC", "Intermediate HCC", "Advanced HCC", "Terminal HCC")
+  idx_hcc_dc <- which(M_t %in% hcc_states & decomp)
+  u_t[idx_hcc_dc & diagnosed[idx_hcc_dc]]  <- u_diagnosed_hcc_dc
+  u_t[idx_hcc_dc & !diagnosed[idx_hcc_dc]] <- u_undiagnosed_hcc_dc
+
+  # Death
+  u_t[M_t == "Death"] <- 0
+
+  # Calculate QALYs for the cycle
+  QALYs <- u_t * cycle_length
+  return(QALYs)
+} 
+
+```
+
+## 05.4 Cost function 
+
+```{r}
+Costs <- function(M_t, diagnosed, decomp, df_X) {
+  c_t <- numeric(length(M_t))
+
+  # Base cirrhosis costs
+  c_t[decomp] <- c_dc / 12
+  c_t[!decomp & M_t != "Death"] <- c_cc / 12
+
+  # Add HCC costs for diagnosed cases
+  idx_early        <- which(M_t == "Early HCC" & diagnosed)
+  idx_intermediate <- which(M_t == "Intermediate HCC" & diagnosed)
+  idx_advanced     <- which(M_t == "Advanced HCC" & diagnosed)
+
+  c_t[idx_early]        <- c_t[idx_early] + c_early / 12
+  c_t[idx_intermediate] <- c_t[idx_intermediate] + c_mid / 12
+  c_t[idx_advanced]     <- c_t[idx_advanced] + c_advanced / 12
+
+  # Terminal HCC cost (overrides everything)
+  c_t[M_t == "Terminal HCC"] <- c_monthly_pall
+
+  # Death = 0
+  c_t[M_t == "Death"] <- 0
+
+  return(c_t)
+}
+
+
+```
+
+## 05.5 The Microsimulation function
+
+```{r}
+MicroSim <- function(n_i, df_X, strategy, seed = 1, cycle_length = 1/12) {
+  set.seed(seed)
+
+  # Sample global parameters before running each simulation
+  sample_parameters()
+
+  m_M <- m_C <- m_E <- matrix(NA, nrow = n_i, ncol = n_cycles + 1,
+                              dimnames = list(paste("ind", 1:n_i), paste("cycle", 0:n_cycles)))
+
+  # Initialize individual-level values
+  v_x <- runif(n_i, min = 0.95, max = 1.05)
+  v_age0 <- age_start
+  v_risk_group <- sample(
+    x = c("low", "mid", "high"),
+    size = n_i,
+    replace = TRUE,
+    prob = c(p_lowrisk, p_intermediaterisk, p_highrisk)
+  )
+
+  df_X <- data.frame(
+    ID = 1:n_i,
+    x = v_x,
+    Age = v_age0,
+    n_cycles_s = rep(0, n_i),
+    M_init = rep("CC", n_i),
+    risk_group = v_risk_group
+  )
+
+  m_M[, 1] <- df_X$M_init
+  diagnosed <- rep(FALSE, n_i)
+  diagnosed_prev <- rep(FALSE, n_i)
+  decomp <- m_M[, 1] == "DC"
+  stage_at_diag <- rep("Not diagnosed", n_i)
+
+  m_C[, 1] <- Costs(m_M[, 1], diagnosed, decomp, df_X)
+  m_E[, 1] <- Effs(m_M[, 1], diagnosed, decomp, df_X, cycle_length)
+
+  for (t in 1:n_cycles) {
+    m_P <- Probs(m_M[, t], df_X, diagnosed, decomp)
+    m_M[, t + 1] <- samplev(m_P, 1)
+
+    df_X$n_cycles_s <- ifelse(m_M[, t + 1] == "DC", df_X$n_cycles_s + 1, 0)
+    valid_idx <- which(!is.na(m_M[, t + 1]) & m_M[, t + 1] != "Death")
+    df_X$Age[valid_idx] <- df_X$Age[valid_idx] + cycle_length * 12
+
+    has_hcc <- m_M[, t + 1] %in% c("Early HCC", "Intermediate HCC", "Advanced HCC")
+    stage_early <- m_M[, t + 1] == "Early HCC"
+    stage_advanced <- m_M[, t + 1] %in% c("Intermediate HCC", "Advanced HCC")
+
+    new_dc_early <- m_M[, t + 1] == "Early HCC" & !decomp & runif(n_i) < p_DC_hcc_early
+    new_dc_mid   <- m_M[, t + 1] == "Intermediate HCC" & !decomp & runif(n_i) < p_DC_hcc_mid
+    new_dc_adv   <- m_M[, t + 1] == "Advanced HCC" & !decomp & runif(n_i) < p_DC_hcc_adv
+    decomp <- m_M[, t + 1] == "DC" | new_dc_early | new_dc_mid | new_dc_adv
+
+    c_followup_mri <- rep(0, n_i)
+    c_biopsy_total <- rep(0, n_i)
+    c_treatment_once <- rep(0, n_i)
+    death_biopsy <- rep(FALSE, n_i)
+
+    if (strategy != "No surveillance" && (t %% 6 == 0)) {
+      idx_mid <- which(df_X$risk_group == "mid")
+      idx_high <- which(df_X$risk_group == "high")
+
+      if (strategy == "US surveillance" || strategy == "Risk-stratified surveillance") {
+        test_result_us <- rep(FALSE, n_i)
+        test_result_us[idx_mid] <- rbinom(length(idx_mid), 1, ifelse(has_hcc[idx_mid], sens_us, 1 - spec_us))
+        diagnosed[idx_mid] <- diagnosed[idx_mid] | test_result_us[idx_mid]
+
+        is_tp_us <- has_hcc[idx_mid] & test_result_us[idx_mid]
+        is_fp_us <- !has_hcc[idx_mid] & test_result_us[idx_mid]
+
+        c_followup_mri[idx_mid[is_tp_us]] <- n_fullmri_truepositive * c_mri
+        c_followup_mri[idx_mid[is_fp_us]] <- n_fullmri_fp_usa * c_mri
+      }
+
+      if (strategy == "GALAD surveillance") {
+        test_result_galad <- rep(FALSE, n_i)
+        test_result_galad[has_hcc] <- rbinom(sum(has_hcc, na.rm = TRUE), 1, sens_galad)
+        test_result_galad[!has_hcc] <- rbinom(sum(!has_hcc, na.rm = TRUE), 1, 1 - spec_galad)
+        diagnosed <- diagnosed | test_result_galad
+
+        is_tp_galad <- has_hcc & test_result_galad
+        is_fp_galad <- !has_hcc & test_result_galad
+
+        c_followup_mri[is_tp_galad] <- n_fullmri_truepositive * c_mri
+        c_followup_mri[is_fp_galad] <- n_fullmri_fp_galad * c_mri
+        c_treatment_once[] <- c_treatment_once[] + c_galad
+      }
+
+      if (strategy == "Risk-stratified surveillance") {
+        test_result_amri <- rep(FALSE, n_i)
+        test_result_amri[idx_high] <- rbinom(length(idx_high), 1, ifelse(has_hcc[idx_high], sens_amri, 1 - spec_mri))
+        diagnosed[idx_high] <- diagnosed[idx_high] | test_result_amri[idx_high]
+
+        is_tp_amri <- has_hcc[idx_high] & test_result_amri[idx_high]
+        is_fp_amri <- !has_hcc[idx_high] & test_result_amri[idx_high]
+
+        c_followup_mri[idx_high[is_tp_amri]] <- n_fullmri_truepositive * c_mri
+        c_followup_mri[idx_high[is_fp_amri]] <- n_fullmri_fp_amri * c_mri
+      }
+
+      # Biopsy logic shared by all strategies
+      needs_biopsy <- rep(FALSE, n_i)
+      idx_biopsy_early <- which(stage_early)
+      if (length(idx_biopsy_early) > 0) {
+        needs_biopsy[idx_biopsy_early] <- rbinom(length(idx_biopsy_early), 1, p_biopsy_indetmri_early)
+      }
+      idx_biopsy_advanced <- which(stage_advanced)
+      if (length(idx_biopsy_advanced) > 0) {
+        needs_biopsy[idx_biopsy_advanced] <- rbinom(length(idx_biopsy_advanced), 1, p_biopsy_indetmri_advanced_terminal)
+      }
+      c_biopsy_total[needs_biopsy] <- c_biopsy
+      comp_biopsy <- rbinom(n_i, 1, p_comp_biopsy)
+      death_biopsy <- rbinom(n_i, 1, p_death_biopsy) == 1
+      c_biopsy_total[as.logical(comp_biopsy)] <- c_biopsy_total[as.logical(comp_biopsy)] + c_biopsy_comp
+    }
+
+    if (strategy == "No surveillance") {
+      idx_E <- which(m_M[, t + 1] == "Early HCC" & !diagnosed)
+      idx_I <- which(m_M[, t + 1] == "Intermediate HCC" & !diagnosed)
+      idx_A <- which(m_M[, t + 1] == "Advanced HCC" & !diagnosed)
+      idx_T <- which(m_M[, t + 1] == "Terminal HCC" & !diagnosed)
+
+      diagnosed[idx_E] <- rbinom(length(idx_E), 1, 0.025) == 1
+      diagnosed[idx_I] <- rbinom(length(idx_I), 1, 0.054) == 1
+      diagnosed[idx_A] <- rbinom(length(idx_A), 1, 0.105) == 1
+      diagnosed[idx_T] <- rbinom(length(idx_T), 1, 0.154) == 1
+    }
+
+    m_M[death_biopsy, t + 1] <- "Death"
+    diagnosed_now <- !diagnosed_prev & diagnosed
+
+    valid_diag_idx <- diagnosed_now & m_M[, t + 1] %in% c("Early HCC", "Intermediate HCC", "Advanced HCC", "Terminal HCC")
+    stage_at_diag[valid_diag_idx] <- m_M[valid_diag_idx, t + 1]
+
+    c_treatment_once[m_M[, t + 1] == "Early HCC" & diagnosed_now]        <- c_early
+    c_treatment_once[m_M[, t + 1] == "Intermediate HCC" & diagnosed_now] <- c_mid
+    c_treatment_once[m_M[, t + 1] == "Advanced HCC" & diagnosed_now]     <- c_advanced
+
+    m_C[, t + 1] <- Costs(m_M[, t + 1], diagnosed, decomp, df_X) + 
+                   c_followup_mri + c_biopsy_total + c_treatment_once
+
+    m_E[, t + 1] <- Effs(m_M[, t + 1], diagnosed, decomp, df_X, cycle_length)
+    diagnosed_prev <- diagnosed
+
+    if (t %% (n_cycles / 10) == 0) {
+      cat("\r", paste(round(t / n_cycles * 100), "% done"))
+    }
+  }
+
+  tc <- m_C %*% (v_dwc * v_wcc)
+  te <- m_E %*% (v_dwe * v_wcc)
+  tc_hat <- mean(tc)
+  te_hat <- mean(te)
+
+  return(list(m_M = m_M, m_C = m_C, m_E = m_E, tc = tc, te = te,
+              tc_hat = tc_hat, te_hat = te_hat,
+              stage_at_diag = stage_at_diag))
+}
+
+
+```
+
+# 06 Run Microsimulation
+
+```{r, eval = TRUE, echo = TRUE, warning = FALSE, message = FALSE, results = FALSE }
+
+# 06 Run Microsimulation
+
+# Run the simulation for each HCC surveillance strategy
+
+outcomes_nosurv <- MicroSim(
+  n_i = n_i,
+  df_X = df_X,
+  strategy = "No surveillance",
+  seed = 1,
+  cycle_length = cycle_length
+)
+
+outcomes_us <- MicroSim(
+  n_i = n_i,
+  df_X = df_X,
+  strategy = "US surveillance",
+  seed = 1,
+  cycle_length = cycle_length
+)
+
+outcomes_galad <- MicroSim(
+  n_i = n_i,
+  df_X = df_X,
+  strategy = "GALAD surveillance",
+  seed = 1,
+  cycle_length = cycle_length
+)
+
+outcomes_riskstrat <- MicroSim(
+  n_i = n_i,
+  df_X = df_X,
+  strategy = "Risk-stratified surveillance",
+  seed = 1,
+  cycle_length = cycle_length
+)
+
+
+```
+
+# 07 Visualize results
+
+```{r}
+# No Surveillance
+plot(density(outcomes_nosurv$tc), main = "Total Cost per Person — No Surveillance", xlab = "Cost ($)")
+plot(density(outcomes_nosurv$te), main = "Total QALYs per Person — No Surveillance", xlab = "QALYs")
+plot_trace_microsim(outcomes_nosurv$m_M)
+
+```
+
+```{r}
+# US Surveillance
+plot(density(outcomes_us$tc), main = "Total Cost per Person — US Surveillance", xlab = "Cost ($)")
+plot(density(outcomes_us$te), main = "Total QALYs per Person — US Surveillance", xlab = "QALYs")
+plot_trace_microsim(outcomes_us$m_M)
+```
+
+
+```{r}
+# GALAD Surveillance
+plot(density(outcomes_galad$tc), main = "Total Cost per Person — Risk-Stratified Surveillance", xlab = "Cost ($)")
+plot(density(outcomes_galad$te), main = "Total QALYs per Person — Risk-Stratified Surveillance", xlab = "QALYs")
+plot_trace_microsim(outcomes_galad$m_M)
+```
+
+
+```{r}
+# Risk-Stratified Surveillance
+plot(density(outcomes_riskstrat$tc), main = "Total Cost per Person — Risk-Stratified Surveillance", xlab = "Cost ($)")
+plot(density(outcomes_riskstrat$te), main = "Total QALYs per Person — Risk-Stratified Surveillance", xlab = "QALYs")
+plot_trace_microsim(outcomes_riskstrat$m_M)
+```
+
+# 08 Cost-effectiveness analysis (CEA) 
+
+```{r}
+
+# Define vectors with US surveillance as the reference
+v_costs <- c(
+  outcomes_us$tc_hat,
+  outcomes_galad$tc_hat,
+  outcomes_riskstrat$tc_hat,
+  outcomes_nosurv$tc_hat
+)
+
+v_effects <- c(
+  outcomes_us$te_hat,
+  outcomes_galad$te_hat,
+  outcomes_riskstrat$te_hat,
+  outcomes_nosurv$te_hat
+)
+
+strategies <- c("US surveillance", "GALAD surveillance", "Risk-stratified surveillance", "No surveillance")
+
+# Create a data frame
+cea_df <- data.frame(
+  Strategy = strategies,
+  Cost = v_costs,
+  QALYs = v_effects
+)
+
+# Calculate incremental values vs. US surveillance (row 1)
+cea_df$Inc_Cost <- cea_df$Cost - cea_df$Cost[1]
+cea_df$Inc_Effect <- cea_df$QALYs - cea_df$QALYs[1]
+
+# Calculate ICER
+cea_df$ICER <- ifelse(cea_df$Inc_Effect > 0, 
+                      cea_df$Inc_Cost / cea_df$Inc_Effect,
+                      NA)
+
+# Add dominance status
+cea_df$Status <- ifelse(cea_df$Inc_Cost < 0 & cea_df$Inc_Effect < 0, "D", 
+                        ifelse(cea_df$Inc_Cost > 0 & cea_df$Inc_Effect < 0, "D", 
+                               ifelse(cea_df$Inc_Cost > 0 & cea_df$Inc_Effect > 0, "ND", "Reference")))
+
+# View results
+print(cea_df)
+
+
+
+
+```
+
+
+
+```{r}
+
+library(ggplot2)
+
+# Order strategies by increasing cost
+cea_df_sorted <- cea_df[order(cea_df$Cost), ]
+
+# Identify non-dominated strategies
+is_dominated <- function(df) {
+  dominated <- rep(FALSE, nrow(df))
+  for (i in 1:(nrow(df) - 1)) {
+    for (j in (i + 1):nrow(df)) {
+      if (df$QALYs[j] >= df$QALYs[i] && df$Cost[j] <= df$Cost[i]) {
+        dominated[i] <- TRUE
+      }
+    }
+  }
+  return(!dominated)
+}
+
+# Keep only non-dominated strategies
+non_dominated <- is_dominated(cea_df_sorted)
+frontier_df <- cea_df_sorted[non_dominated, ]
+
+ggplot(cea_df_sorted, aes(x = QALYs, y = Cost, label = Strategy)) +
+  geom_point(size = 3, color = ifelse(non_dominated, "black", "gray")) +
+  geom_text(nudge_x = 0.02, hjust = 0, size = 4) +
+  geom_line(data = frontier_df, aes(x = QALYs, y = Cost), color = "red", size = 1) +
+  scale_x_continuous(expand = expansion(mult = c(0.01, 0.15))) +
+  coord_cartesian(clip = "off") +
+  labs(title = "Cost-Effectiveness Frontier",
+       x = "QALYs",
+       y = "Cost ($)",
+       caption = "Red line = cost-effectiveness frontier\nGray = dominated strategies") +
+  theme_minimal(base_size = 14)
+
+```
+
+
+# 09 Cost-effectiveness acceptability curve (CEAC)
+
+```{r}
+
+# Load dampack
+library(dampack)
+
+# Store total costs and effects per individual (for CEAC-like pseudo-PSA)
+tc_all <- cbind(
+  as.vector(outcomes_nosurv$tc),
+  as.vector(outcomes_us$tc),
+  as.vector(outcomes_galad$tc),
+  as.vector(outcomes_riskstrat$tc)
+)
+
+te_all <- cbind(
+  as.vector(outcomes_nosurv$te),
+  as.vector(outcomes_us$te),
+  as.vector(outcomes_galad$te),
+  as.vector(outcomes_riskstrat$te)
+)
+
+# Updated strategy names
+v_names_str_ceac <- c("No surveillance", "US surveillance", "GALAD surveillance", "Risk-stratified surveillance")
+
+# Create pseudo-PSA object
+psa_obj <- make_psa_obj(
+  cost = tc_all,
+  effect = te_all,
+  strategies = v_names_str_ceac
+)
+
+# Willingness-to-pay thresholds
+wtp_range <- seq(0, 75000, by = 5000)
+
+# Calculate CEAC
+ceac_obj <- ceac(psa = psa_obj, wtp = wtp_range)
+
+# Plot CEAC
+plot(ceac_obj,
+     show_legend = TRUE,
+     legend_position = "bottomright",
+     xlab = "Willingness-to-pay Threshold ($/QALY)",
+     ylab = "Probability Cost-Effective",
+     main = "Cost-Effectiveness Acceptability Curve")
+
+
+
+```
+#At a given WTP threshold, the strategy with the highest expected net monet
+
+# 10 Per person and population EVPI
+
+```{r}
+# Vector of WTP thresholds
+v_wtp <- c(25000, 50000, 75000)
+
+# Create PSA object from probabilistic simulation results
+psa_obj <- make_psa_obj(
+  cost = tc_all,                   # matrix of total cost (rows = iterations, cols = strategies)
+  effect = te_all,                 # matrix of total QALYs
+  strategies = c("No surveillance", "US surveillance","GALAD surveillance", "Risk-stratified surveillance")
+)
+
+# Per-person EVPI
+evpi <- calc_evpi(psa = psa_obj, wtp = v_wtp)
+evpi
+
+# Population parameters
+pop_size <- 184460    # Example
+horizon  <- 60        # time horizon in years 
+
+# Population EVPI
+evpi$EVPI_pop <- evpi$EVPI * pop_size * horizon
+evpi
+
+```
+
+
+
+# 11 Per person and population EVPPI (for all cost parameters)
+```{r}
+
+Pending 
+
+```
+
+# 12 Empirical sample size 
+
+```{r}
+
+Pending
+
+```
+
+
+# 13 Distribution of stage at diagnosis
+
+```{r}
+df_stage <- data.frame(
+  stage = c(outcomes_nosurv$stage_at_diag,
+            outcomes_us$stage_at_diag,
+            outcomes_galad$stage_at_diag,
+            outcomes_riskstrat$stage_at_diag),
+  strategy = rep(
+    c("No surveillance", "US surveillance", "GALAD surveillance", "Risk-stratified surveillance"),
+    each = n_i
+  )
+)
+
+df_stage_hcconly <- df_stage[df_stage$stage != "Not diagnosed", ]
+
+df_stage_hcconly$stage <- factor(
+  df_stage_hcconly$stage,
+  levels = c("Early HCC", "Intermediate HCC", "Advanced HCC", "Terminal HCC")
+)
+
+
+ggplot(df_stage_hcconly, aes(x = strategy, fill = stage)) +
+  geom_bar(position = "fill") +
+  scale_y_continuous(labels = scales::percent_format()) +
+  labs(
+    title = "HCC Stage at Diagnosis by Surveillance Strategy",
+    x = "Strategy", y = "Proportion of Diagnosed Patients", fill = "HCC Stage"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+
+table(df_stage$strategy, df_stage$stage)
+
+```
+
+# 13 Sample size for the outer loop
+
+```{r}
+# Fixed size for inner loop
+n_inner <- 184460
+
+# Outer loop sizes
+outer_sizes <- seq(10, 100, by = 10)
+
+# Storage for summary ICER stats
+icer_summary <- data.frame()
+
+for (n_outer in outer_sizes) {
+  icer_temp <- data.frame()
+
+  for (iter in 1:n_outer) {
+    cat("Outer loop:", n_outer, "- Iteration:", iter, "\n")
+
+    df_X <- generate_df_X(n_inner)
+
+    out_nosurv <- MicroSim(n_i = n_inner, df_X = df_X, strategy = "No surveillance", seed = iter)
+    out_us <- MicroSim(n_i = n_inner, df_X = df_X, strategy = "US surveillance", seed = iter)
+    out_risk <- MicroSim(n_i = n_inner, df_X = df_X, strategy = "Risk-stratified surveillance", seed = iter)
+
+    cost <- c(out_nosurv$tc_hat, out_us$tc_hat, out_risk$tc_hat)
+    qaly <- c(out_nosurv$te_hat, out_us$te_hat, out_risk$te_hat)
+    strategies <- c("No surveillance", "US surveillance", "Risk-stratified surveillance")
+
+    comparisons <- list(
+      c("No surveillance", "US surveillance"),
+      c("No surveillance", "Risk-stratified surveillance"),
+      c("US surveillance", "Risk-stratified surveillance")
+    )
+
+    for (comp in comparisons) {
+      base <- which(strategies == comp[1])
+      alt <- which(strategies == comp[2])
+      inc_cost <- cost[alt] - cost[base]
+      inc_qaly <- qaly[alt] - qaly[base]
+      icer <- ifelse(inc_qaly == 0, NA, inc_cost / inc_qaly)
+
+      icer_temp <- rbind(icer_temp, data.frame(
+        outer_iter = n_outer,
+        comparator = comp[1],
+        strategy = comp[2],
+        ICER = icer
+      ))
+    }
+  }
+
+  # Summarize by strategy-comparator pair
+  summary_stats <- aggregate(ICER ~ strategy + comparator, data = icer_temp, FUN = function(x) c(mean = mean(x), sd = sd(x)))
+  summary_stats <- do.call(data.frame, summary_stats)
+  summary_stats$outer_iter <- n_outer
+
+  icer_summary <- rbind(icer_summary, summary_stats)
+}
+
+
+```
+
+
+# 14 2D PSA
+
+```{r}
+
+# Number of outer-loop simulations (parameter sets)
+n_psa <- 1000
+
+# Preallocate results
+psa_costs <- array(NA, dim = c(n_i, n_psa, 4))  # 4 strategies
+psa_effects <- array(NA, dim = c(n_i, n_psa, 4))
+strategy_names <- c("No surveillance", "US surveillance", "GALAD surveillance", "Risk-stratified surveillance")
+
+for (i in 1:n_psa) {
+  cat("\n>>> Running outer loop PSA iteration:", i, "of", n_psa)
+
+  # Sample from distributions
+  sample_parameters()
+
+  # Sample individual-level data for this PSA draw
+  df_X <- data.frame(
+    ID = 1:n_i,
+    Age = round(rnorm(n_i, mean = 49.8, sd = 15)),
+    risk_group = sample(c("low", "mid", "high"), size = n_i, replace = TRUE, prob = c(p_lowrisk, p_intermediaterisk, p_highrisk)),
+    M_init = sample(c("CC", "DC"), size = n_i, replace = TRUE, prob = c(0.85, 0.15)),
+    n_cycles_s = 0
+  )
+  df_X$Age <- pmin(pmax(df_X$Age, 40), 90)  # Bound ages to 40-90
+
+  # Run for each strategy
+  outcomes_nosurv <- MicroSim(n_i, df_X, strategy = "No surveillance", seed = i)
+  outcomes_us     <- MicroSim(n_i, df_X, strategy = "US surveillance", seed = i)
+  outcomes_galad  <- MicroSim(n_i, df_X, strategy = "GALAD surveillance", seed = i)
+  outcomes_risk   <- MicroSim(n_i, df_X, strategy = "Risk-stratified surveillance", seed = i)
+
+  # Store results
+  psa_costs[, i, 1] <- as.vector(outcomes_nosurv$tc)
+  psa_costs[, i, 2] <- as.vector(outcomes_us$tc)
+  psa_costs[, i, 3] <- as.vector(outcomes_galad$tc)
+  psa_costs[, i, 4] <- as.vector(outcomes_risk$tc)
+
+  psa_effects[, i, 1] <- as.vector(outcomes_nosurv$te)
+  psa_effects[, i, 2] <- as.vector(outcomes_us$te)
+  psa_effects[, i, 3] <- as.vector(outcomes_galad$te)
+  psa_effects[, i, 4] <- as.vector(outcomes_risk$te)
+}
+
+```
