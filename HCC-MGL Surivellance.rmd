@@ -1,7 +1,7 @@
 ---
 title: 'HCC surveillance in Canada'
 subtitle: 'HAD 5312H- Decision Modeling for Clinical Policy and Economic Evaluation'
-author: "Anudari Zorigtbaatar - The DARTH workgroup"
+author: "Anudari Zorigtbaatar - with template from the The DARTH workgroup"
 output:
   html_document: default
   pdf_document: default
